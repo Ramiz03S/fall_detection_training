@@ -259,4 +259,4 @@ if __name__ == "__main__":
     
     study = optuna_init(STUDY_NAME)
     
-    study.optimize(train, n_trials=16)
+    study.optimize(train, n_trials=len(SEARCH_SPACE["alpha"]) * len(SEARCH_SPACE["gamma"]))
