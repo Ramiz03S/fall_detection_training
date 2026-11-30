@@ -3,20 +3,21 @@ import json
 from pathlib import Path
 from dotenv import load_dotenv
 import numpy as np
-from numpy import log, concatenate
+from numpy import log
 import tensorflow as tf
 import keras
-import pandas as pd
-from sklearn.metrics import roc_curve
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold, KFold, train_test_split
 from dataset_utils import make_X_Y, fit_normalizer, normalize
 from datetime import datetime
 import optuna
 
-STUDY_NAME = "study_3_kfall"
+STUDY_NAME = "study_4_kfall_pauc"  # new name: earlier studies were scored on a different objective
 DATASET_USED = "kfall" # or "sisfall"
-RAND_STATE = 5
+SPLIT_SEED = 5
+TRAIN_SEED = 5
 SEARCH_SPACE = {"alpha":[0.5, 0.8, 0.85, 0.9], "gamma":[0, 2, 3, 4]}
+OBJECTIVE = "p_auc_mean_last_k"  # stored on the study so old/new objectives never mix
 
 
 sisfall_subject_adult_list = [f"SA{str(i).zfill(2)}" for i in range(1, 24)]
@@ -42,16 +43,31 @@ else:
 
 EPOCHS = 200
 BATCH_SIZE = 512
-RATE_FALLS = 0.10
+THRESHOLD_FALLS = 0.549  # monitoring metrics only, not used for scoring
+RATE_FALLS = {"sisfall": 0.024, "kfall": 0.109}[DATASET_USED]
 LEARNING_RATE = 0.0005
 N_SPLITS = 5
 DATETIME = str(datetime.now().replace(microsecond=0))
 TEST_SIZE = 0.15
 FOLDS_RAN = 5
-PATIENCE = 20
-DELTA = 0.001
-START_FROM_EPOCH = 20
+MIN_TPR = 0.98
+LAST_K = 5  # EPOCHS has to be >= LAST_K
 
+
+class PAUC(keras.callbacks.Callback):
+    def __init__(self, X, Y):
+        super().__init__()
+        self.X, self.y = X, Y.argmax(axis=1)
+        self.scores = []
+
+    def on_epoch_end(self, epoch, logs=None):
+        p = self.model.predict(self.X, batch_size=BATCH_SIZE, verbose=0)[:, 1]
+        # Flipping labels and probabilities swaps TPR with TNR (1 - FPR), mapping TPR >= MIN_TPR to FPR <= (1 - MIN_TPR).
+        # This lets roc_auc_score's max_fpr compute the McClish-standardized partial AUC for the [0.98, 1.0] sensitivity range.
+        score = roc_auc_score(1 - self.y, 1 - p, max_fpr=1 - MIN_TPR)
+        self.scores.append(score)
+        if logs is not None:
+            logs["val_pauc"] = score   # so CSVLogger and TensorBoard record it too
 
 def make_TinyCNN():
     
@@ -81,9 +97,6 @@ def compile_model(tinyCNN_model_instance, threshold, alpha_falls, gamma, lr):
         jit_compile=False,
         loss=keras.losses.CategoricalFocalCrossentropy(alpha=[1 - alpha_falls, alpha_falls], gamma=gamma),
         metrics=[
-            keras.metrics.SpecificityAtSensitivity(
-                sensitivity=0.98, class_id=1, name="spec_at_sens98", num_thresholds=1000
-            ),
             # Recall divides true_positives by the sum of true_positives and false_negatives
             keras.metrics.Recall(class_id=1, name="sensitivity", thresholds=threshold), 
             # TP (correct falls) / (TP (correct falls) + FN (Falls predicted as ADLs))
@@ -97,25 +110,6 @@ def compile_model(tinyCNN_model_instance, threshold, alpha_falls, gamma, lr):
         ]
     )
     
-def threshold_sweep(fall_probs, labels):
-    results_dict = {}
-    fpr, tpr, thresholds = roc_curve(labels, fall_probs, drop_intermediate=False)
-
-    table = pd.DataFrame({
-        "threshold":   thresholds,
-        "sensitivity": tpr,
-        "specificity": 1 - fpr,
-    })
-
-    achieved_sensitivity = table[table["sensitivity"] >= 0.98]
-    best_specificity = achieved_sensitivity.sort_values(["specificity", "sensitivity"], ascending=False).iloc[0]            
-            
-    results_dict["sensitivity"] = best_specificity["sensitivity"]
-    results_dict["specificity"] = best_specificity["specificity"]
-    results_dict["threshold"] = best_specificity["threshold"]
-            
-    return results_dict     
-
 def train(trial : optuna.Trial):
     
     ALPHA_FALLS = trial.suggest_categorical("alpha", choices=SEARCH_SPACE["alpha"])
@@ -144,12 +138,12 @@ def train(trial : optuna.Trial):
     (optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'tensorboard').mkdir(parents=True, exist_ok=True)
     
     if DATASET_USED == "sisfall":
-        train_val_set, test_set, train_val_type, test_set_type = train_test_split(sisfall_subject_list, sisfall_subject_type_list, test_size=TEST_SIZE, random_state=RAND_STATE, shuffle=True, stratify=sisfall_subject_type_list)
-        skf = StratifiedKFold(n_splits=N_SPLITS, random_state=RAND_STATE, shuffle=True)
+        train_val_set, test_set, train_val_type, test_set_type = train_test_split(sisfall_subject_list, sisfall_subject_type_list, test_size=TEST_SIZE, random_state=SPLIT_SEED, shuffle=True, stratify=sisfall_subject_type_list)
+        skf = StratifiedKFold(n_splits=N_SPLITS, random_state=SPLIT_SEED, shuffle=True)
         train_val_gen = skf.split(train_val_set, train_val_type)
     elif DATASET_USED == "kfall":
-        train_val_set, test_set = train_test_split(kfall_subject_list, test_size=TEST_SIZE, random_state=RAND_STATE, shuffle=True)
-        kf = KFold(n_splits=N_SPLITS, random_state=RAND_STATE, shuffle=True)
+        train_val_set, test_set = train_test_split(kfall_subject_list, test_size=TEST_SIZE, random_state=SPLIT_SEED, shuffle=True)
+        kf = KFold(n_splits=N_SPLITS, random_state=SPLIT_SEED, shuffle=True)
         train_val_gen = kf.split(train_val_set)
     
     # X_test, Y_test = make_X_Y(test_set, dataset_processed_path)
@@ -161,12 +155,13 @@ def train(trial : optuna.Trial):
         "epochs": EPOCHS,
         "alpha": ALPHA_FALLS,
         "gamma": GAMMA,
+        "threshold_falls": THRESHOLD_FALLS,
         "rate_falls": RATE_FALLS,
         "n_splits": N_SPLITS,
-        "rand_state": RAND_STATE,
-        "patience" : PATIENCE,
-        "delta" : DELTA,
-        "start_from_epoch" :START_FROM_EPOCH,
+        "split_seed": SPLIT_SEED,
+        "train_seed": TRAIN_SEED,
+        "min_tpr": MIN_TPR,
+        "last_k": LAST_K,
         "run_description": RUN_DESCRIPTION,
         "subjects_used": SUBJECTS,
         "dataset used" : DATASET_USED
@@ -175,13 +170,12 @@ def train(trial : optuna.Trial):
     with open(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/f'test_params.json', "w") as f:
         json.dump({'test_set':test_set, 'test_size':TEST_SIZE}, f, indent=4)
     
-    folds_fall_probs = []
-    folds_labels = []
+    fold_paucs = []
     
     for fold, (train_index, val_index) in enumerate(train_val_gen):
         
         keras.backend.clear_session()
-        keras.utils.set_random_seed(RAND_STATE)
+        keras.utils.set_random_seed(TRAIN_SEED)
         
         if fold == FOLDS_RAN:
             break
@@ -196,13 +190,7 @@ def train(trial : optuna.Trial):
         csv_logger = keras.callbacks.CSVLogger(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'metrics'/f'fold_{fold}.log', 
                                                separator=',',
                                                append=False)
-        checkpoint = keras.callbacks.ModelCheckpoint(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'models'/f'fold_{fold}.keras', 
-                                                     monitor="val_spec_at_sens98", save_best_only=True, mode="max")
         tensorboard = keras.callbacks.TensorBoard(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'tensorboard'/f'fold_{fold}')
-        earlystopping = keras.callbacks.EarlyStopping(monitor="val_spec_at_sens98", 
-                                                      mode="max", patience=PATIENCE, 
-                                                      start_from_epoch=START_FROM_EPOCH, 
-                                                      min_delta=DELTA)
         
         with open(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/f'fold_{fold}_hparams.json', "w") as f:
             json.dump(hparams | {'train_set':train_set, 'val_set':val_set}, f, indent=4)
@@ -215,54 +203,59 @@ def train(trial : optuna.Trial):
         mean, std = fit_normalizer(X_train, 
                                    save_path=optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/f'norm_stats_fold_{fold}.npz')
 
-        compile_model(model, threshold=0.5, alpha_falls=ALPHA_FALLS, gamma=GAMMA, lr=LEARNING_RATE)
+        compile_model(model, threshold=THRESHOLD_FALLS, alpha_falls=ALPHA_FALLS, gamma=GAMMA, lr=LEARNING_RATE)
+
+        X_val_n = normalize(X_val, mean, std)
+        pauc_cb = PAUC(X_val_n, Y_val)
+
         model.fit(
             x=normalize(X_train, mean, std),
             y=Y_train,
             shuffle=True, batch_size=BATCH_SIZE, epochs=EPOCHS,
-            validation_data=(normalize(X_val, mean, std), Y_val),
-            callbacks=[csv_logger, checkpoint, tensorboard, earlystopping],
+            validation_data=(X_val_n, Y_val),
+            callbacks=[pauc_cb, csv_logger, tensorboard],   # pauc_cb first
             verbose=2)
         
         
-        best_model = keras.models.load_model(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'models'/f'fold_{fold}.keras',
-                                             compile=False)
-        Y_val_predict = best_model.predict(normalize(X_val, mean, std), batch_size=BATCH_SIZE)
-        fall_probs = Y_val_predict[:,1]
-        labels = Y_val.argmax(axis=1) 
-        
-        folds_fall_probs.append(fall_probs)
-        folds_labels.append(labels)
+        model.save(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'models'/f'fold_{fold}.keras')
+        fold_paucs.append(float(np.mean(pauc_cb.scores[-LAST_K:])))
     
-    all_fall_probs = concatenate(folds_fall_probs)
-    all_labels = concatenate(folds_labels)
+    p_auc_mean = float(np.mean(fold_paucs))
+    p_auc_std = float(np.std(fold_paucs))
     
-    results = threshold_sweep(all_fall_probs, all_labels)
+    with open(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'p_auc_val_result.json', "w") as f:
+        json.dump({"p_auc_per_fold": fold_paucs,
+                   "p_auc_mean": p_auc_mean,
+                   "p_auc_std": p_auc_std,
+                   "last_k": LAST_K,
+                   "min_tpr": MIN_TPR}, f, indent=4)
     
-    trial.set_user_attr("sensitivity", float(results["sensitivity"]))
-    trial.set_user_attr("specificity", float(results["specificity"]))
-    trial.set_user_attr("threshold", float(results["threshold"]))
+    trial.set_user_attr("p_auc_per_fold", fold_paucs)
+    trial.set_user_attr("p_auc_std", p_auc_std)
     
-    return float(results["specificity"])
+    return p_auc_mean
 
 def optuna_init(study_name):
     load_dotenv(override=True)  
     optuna_runs_path = Path(os.environ.get("OPTUNA_RUNS_ROOT"))
     (optuna_runs_path).mkdir(parents=True, exist_ok=True)
     
-    sampler = optuna.samplers.GridSampler(search_space=SEARCH_SPACE, seed=RAND_STATE)
+    sampler = optuna.samplers.GridSampler(search_space=SEARCH_SPACE, seed=SPLIT_SEED)
     study = optuna.create_study(direction="maximize", sampler=sampler, storage=f"sqlite:///{str(optuna_runs_path/'tuning.db')}", study_name=study_name, load_if_exists=True)
 
-    # guard against appending trials from one dataset to a study made on another
-    study_dataset = study.user_attrs.get("dataset")
-    if study_dataset is None:
-        study.set_user_attr("dataset", DATASET_USED)
-    elif study_dataset != DATASET_USED:
-        raise ValueError(f"Study '{study_name}' was created for '{study_dataset}', but DATASET_USED is '{DATASET_USED}'. Use a different STUDY_NAME.")
+    # guard against appending trials to a study made on another dataset or scored with another objective
+    for key, value in {"dataset": DATASET_USED, "objective": OBJECTIVE}.items():
+        stored = study.user_attrs.get(key)
+        if stored is None and len(study.trials) == 0:
+            study.set_user_attr(key, value)
+        elif stored != value:
+            raise ValueError(f"Study '{study_name}' has {key}={stored!r}, but this script uses {value!r}. Use a different STUDY_NAME.")
 
     return study       
 
 if __name__ == "__main__":
+    
+    assert EPOCHS >= LAST_K, "EPOCHS must be >= LAST_K"
     
     study = optuna_init(STUDY_NAME)
     
