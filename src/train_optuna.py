@@ -12,12 +12,12 @@ from dataset_utils import make_X_Y, fit_normalizer, normalize
 from datetime import datetime
 import optuna
 
-STUDY_NAME = "study_4_kfall_pauc"  # new name: earlier studies were scored on a different objective
-DATASET_USED = "kfall" # or "sisfall"
+STUDY_NAME = "sisfall_3"
+DATASET_USED = "sisfall" # or "kfall"
 SPLIT_SEED = 5
 TRAIN_SEED = 5
-SEARCH_SPACE = {"alpha":[0.5, 0.8, 0.85, 0.9], "gamma":[0, 2, 3, 4]}
-OBJECTIVE = "p_auc_mean_last_k"  # stored on the study so old/new objectives never mix
+SEARCH_SPACE = {"alpha":[0.9, 0.97], "gamma":[4]}
+OBJECTIVE = "p_auc_mean_last_k"
 
 
 sisfall_subject_adult_list = [f"SA{str(i).zfill(2)}" for i in range(1, 24)]
@@ -43,7 +43,6 @@ else:
 
 EPOCHS = 200
 BATCH_SIZE = 512
-THRESHOLD_FALLS = 0.549  # monitoring metrics only, not used for scoring
 RATE_FALLS = {"sisfall": 0.024, "kfall": 0.109}[DATASET_USED]
 LEARNING_RATE = 0.0005
 N_SPLITS = 5
@@ -82,32 +81,15 @@ def make_TinyCNN():
     
     return keras.Model(inputs=inputs, outputs=outputs)
 
-# deprecated
-def adapt_normalization_layer(tinyCNN_model_instance, X_train):
-    layer = tinyCNN_model_instance.get_layer(index=1)
-    layer.adapt(X_train)
-
 def output_bias_init(tinyCNN_model_instance, rate_falls):
     dense_layer = tinyCNN_model_instance.layers[-1]
     dense_layer.bias.assign(log([1 - rate_falls, rate_falls]).astype("float32"))
 
-def compile_model(tinyCNN_model_instance, threshold, alpha_falls, gamma, lr):
+def compile_model(tinyCNN_model_instance, alpha_falls, gamma, lr):
     tinyCNN_model_instance.compile(
         optimizer=keras.optimizers.Adam(learning_rate=lr), 
         jit_compile=False,
-        loss=keras.losses.CategoricalFocalCrossentropy(alpha=[1 - alpha_falls, alpha_falls], gamma=gamma),
-        metrics=[
-            # Recall divides true_positives by the sum of true_positives and false_negatives
-            keras.metrics.Recall(class_id=1, name="sensitivity", thresholds=threshold), 
-            # TP (correct falls) / (TP (correct falls) + FN (Falls predicted as ADLs))
-            # Of the actual falls, how many did the model catch (as falls)?
-            # miss rate is (1 − sensitivity)
-            keras.metrics.Recall(class_id=0, name="specificity", thresholds=1-threshold), 
-            # TP (correct ADLs) / (TP (correct ADLs) + FN (ADLs predicted as Falls))
-            # Of the actual negatives (ADL), how many did the model correctly reject (as falls)? 
-            # 1 − specificity is the false alarm rate
-            
-        ]
+        loss=keras.losses.CategoricalFocalCrossentropy(alpha=[1 - alpha_falls, alpha_falls], gamma=gamma)
     )
     
 def train(trial : optuna.Trial):
@@ -155,7 +137,6 @@ def train(trial : optuna.Trial):
         "epochs": EPOCHS,
         "alpha": ALPHA_FALLS,
         "gamma": GAMMA,
-        "threshold_falls": THRESHOLD_FALLS,
         "rate_falls": RATE_FALLS,
         "n_splits": N_SPLITS,
         "split_seed": SPLIT_SEED,
@@ -199,11 +180,10 @@ def train(trial : optuna.Trial):
         model = make_TinyCNN()
         output_bias_init(model, rate_falls=RATE_FALLS)
 
-        #adapt_normalization_layer(model, X_train)
         mean, std = fit_normalizer(X_train, 
                                    save_path=optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/f'norm_stats_fold_{fold}.npz')
 
-        compile_model(model, threshold=THRESHOLD_FALLS, alpha_falls=ALPHA_FALLS, gamma=GAMMA, lr=LEARNING_RATE)
+        compile_model(model, alpha_falls=ALPHA_FALLS, gamma=GAMMA, lr=LEARNING_RATE)
 
         X_val_n = normalize(X_val, mean, std)
         pauc_cb = PAUC(X_val_n, Y_val)
@@ -213,9 +193,8 @@ def train(trial : optuna.Trial):
             y=Y_train,
             shuffle=True, batch_size=BATCH_SIZE, epochs=EPOCHS,
             validation_data=(X_val_n, Y_val),
-            callbacks=[pauc_cb, csv_logger, tensorboard],   # pauc_cb first
+            callbacks=[pauc_cb, csv_logger, tensorboard],
             verbose=2)
-        
         
         model.save(optuna_runs_path/f'study_{STUDY_NAME}'/f'run_{RUN}'/'models'/f'fold_{fold}.keras')
         fold_paucs.append(float(np.mean(pauc_cb.scores[-LAST_K:])))
