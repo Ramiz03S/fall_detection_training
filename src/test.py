@@ -14,9 +14,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-RUN = "sisfall"
+RUN = "kfall"
 RUN_DESCRIPTION = ""
-DATASET_USED = "sisfall" # or "kfall"
+DATASET_USED = "kfall" # or "kfall"
 EPOCHS = 200
 BATCH_SIZE = 512
 ALPHA_FALLS = 0.97
@@ -235,7 +235,7 @@ def plot_training_curves(log_path, save_path):
     fig.tight_layout()
     _save(fig, save_path)
 
-def main():
+def final_train():
 
     devices = tf.config.list_physical_devices('GPU')
     print("number of gpu devices: ", len(devices))
@@ -295,18 +295,7 @@ def main():
 
     X_train, Y_train = make_X_Y(train_val_set, dataset_processed_path)
 
-    # Test set built one subject at a time so every window keeps its subject id for the per-subject breakdown
-    X_test_parts, Y_test_parts, test_subject_ids = [], [], []
-    for subject in test_set:
-        X_s, Y_s = make_X_Y([subject], dataset_processed_path)
-        X_test_parts.append(X_s)
-        Y_test_parts.append(Y_s)
-        test_subject_ids.extend([subject] * len(Y_s))
-    X_test = np.concatenate(X_test_parts, axis=0)
-    Y_test = np.concatenate(Y_test_parts, axis=0)
-    test_subject_ids = np.array(test_subject_ids)
-
-    assert np.isfinite(X_train).all() and np.isfinite(X_test).all(), "Dataset contains NaN or Inf"
+    assert np.isfinite(X_train).all(), "Dataset contains NaN or Inf"
 
     csv_logger = keras.callbacks.CSVLogger(test_run_path/'metrics'/'train.log',
                                            separator=',',
@@ -331,6 +320,43 @@ def main():
 
     model.save(test_run_path/'models'/'final.keras')
 
+def test():
+
+    load_dotenv(override=True)
+    keras.backend.clear_session()
+    keras.utils.set_random_seed(TRAIN_SEED)
+    
+    if DATASET_USED == "sisfall":
+        dataset_processed_path = Path(os.environ.get("SISFALL_DATASET_PROCESSED_ROOT"))
+    elif DATASET_USED == "kfall":
+        dataset_processed_path = Path(os.environ.get("KFALL_DATASET_PROCESSED_ROOT"))
+
+    print("Data path:", dataset_processed_path.resolve())
+
+    runs_path = (Path(os.environ.get("RUNS_ROOT")))/DATASET_USED
+    test_run_path = runs_path/f'test_{RUN}'
+    model = keras.models.load_model(test_run_path/'models'/'final.keras', compile=False)
+
+    with open(test_run_path/'hparams.json') as f:
+        hp = json.load(f)
+    test_set = hp["test_set"]
+
+    norm_stats = np.load(test_run_path/"norm_stats.npz")
+    mean, std = norm_stats["mean"], norm_stats["std"]
+
+    # Test set built one subject at a time so every window keeps its subject id for the per-subject breakdown
+    X_test_parts, Y_test_parts, test_subject_ids = [], [], []
+    for subject in test_set:
+        X_s, Y_s = make_X_Y([subject], dataset_processed_path)
+        X_test_parts.append(X_s)
+        Y_test_parts.append(Y_s)
+        test_subject_ids.extend([subject] * len(Y_s))
+    X_test = np.concatenate(X_test_parts, axis=0)
+    Y_test = np.concatenate(Y_test_parts, axis=0)
+    test_subject_ids = np.array(test_subject_ids)
+
+    assert np.isfinite(X_test).all(), "Dataset contains NaN or Inf"
+
     X_test_n = normalize(X_test, mean, std)
     p_fall = model.predict(X_test_n, batch_size=BATCH_SIZE, verbose=0)[:, 1]
     y_test = Y_test.argmax(axis=1)
@@ -342,6 +368,8 @@ def main():
     overall["roc_auc"] = float(roc_auc_score(y_test, p_fall))
 
     # Cross-check against Keras's own metrics on the same data
+    loss_fun = model_loss_fun(alpha_falls = ALPHA_FALLS, gamma = GAMMA)
+    compile_model(model, loss_fun)
     keras_eval = model.evaluate(X_test_n, Y_test, batch_size=BATCH_SIZE, verbose=0, return_dict=True)
     overall["keras_evaluate"] = {k: float(v) for k, v in keras_eval.items()}
 
@@ -361,8 +389,9 @@ def main():
     with open(test_run_path/'test_result.json', "w") as f:
         json.dump(results, f, indent=4)
 
-    plot_save_path = Path(os.environ.get("PLOT_SAVE_ROOT"))/f"{DATASET_USED}"/f"{RUN}"
-    plot_save_path.mkdir(parents=True, exist_ok=True)
+    # plot_save_path = Path(os.environ.get("PLOT_SAVE_ROOT"))/f"{DATASET_USED}"/f"{RUN}"
+    # plot_save_path.mkdir(parents=True, exist_ok=True)
+    plot_save_path = test_run_path
     plot_confusion_matrix(overall, plot_save_path/'confusion_matrix.png')
     plot_score_distributions(y_test, p_fall, plot_save_path/'score_distributions.png')
     plot_per_subject(per_subject, plot_save_path/'per_subject.png')
@@ -380,4 +409,4 @@ def main():
 
 if __name__ == "__main__":
 
-    main()
+    test()
