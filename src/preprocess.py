@@ -1,5 +1,16 @@
 """
+Preprocesses the loaded KFall and SisFall datasets into windows and one hot encoded labels, saved per subject.
+
+KFall (preprocess_kfall):
+Iterates over each subjects trials. KFall is already sampled at 100 Hz, so no downsampling is needed. The FrameCounter
+column is dropped, keeping the 6 sensor values and the label of each time point. Fall trials are found from the task
+ID in their file name (20 to 34, i.e. F01 to F15). All the following steps, from extending the fall phase to saving
+the .npz files, are the same as for SisFall below.
+
+SisFall (preprocess_sisfall):
 Iterates over each subjects trials. For each it first performs downsampling for 200 Hz to 100 Hz. 
+The downsampling uses scipy's decimate by default (anti-aliasing filter, then keeping every 2nd sample), or averages
+each pair of samples with resampling_method="average". The label of each new sample is the max of the pair.
 Then for trials containing falls, it extends the fall phase by 50 samples (0.5 seconds). 
 Cuts the trial short 50 samples after the extended fall phase to remove the lying on ground portion.
 Then a sliding window is performed over the trial's data of length 50 samples and stride 10 samples. 
@@ -47,15 +58,19 @@ def preprocess_kfall():
             
             trial_df = pd.read_csv(file)
             
+            # no resampling needed as KFall is already sampled at 100 Hz
+            # dropping the FrameCounter column, keeping the 6 sensor values (x) and the label (y)
             x = trial_df.iloc[:, 1:7].to_numpy(dtype=float)
             y = trial_df.iloc[:, 7:8].to_numpy(dtype=int)
 
             trial_np = np.concatenate((x, y), axis=1)
 
             # extending the fall phase by 0.5s at 100 Hz (50 samples)
+            # fall tasks (F01 to F15) have task IDs 20 to 34, read from the file name e.g. S06T20R01.csv
             is_fall = 20 <= int(file.name[4:6]) <= 34
             if is_fall:
         
+                # labels is a view of trial_np, so extending the fall phase in labels also updates trial_np
                 labels = trial_np[:, -1]
                 fall_indicies = np.where(labels == 1)
                 last_fall_index = fall_indicies[0][-1]
@@ -73,6 +88,7 @@ def preprocess_kfall():
 
             window_labels = np.zeros(windows_view.shape[0]) # each window gets a final class label of 0 or 1 (fall)
             
+            # a window is labelled as FALL if at least 20 of its 50 samples (40%) are fall samples
             for i, labels in enumerate(windows_view[:,-1]):
                 
                 counter = Counter(labels)
@@ -158,5 +174,5 @@ def preprocess_sisfall(resampling_method="decimate"):
 
 if __name__ == "__main__":
 
-    # preprocess_kfall()
+    preprocess_kfall()
     preprocess_sisfall(resampling_method="decimate")
