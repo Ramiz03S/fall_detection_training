@@ -24,73 +24,6 @@ kfall_subject_list = [
     "SA30", "SA31", "SA32", "SA33", "SA35", "SA36", "SA37", "SA38",
 ]
 
-# output_signature_window = tf.TensorSpec(shape=(6,50,1), dtype=tf.float32)
-# output_signature_label = tf.TensorSpec(shape=(2,), dtype=tf.int32)
-# output_signature = (output_signature_window, output_signature_label)
-
-# deprecated
-def yield_subject_windows(subject, with_labels):
-    load_dotenv()  
-    sisfall_dataset_processed_path = Path(os.environ.get("SISFALL_DATASET_PROCESSED_ROOT"))
-    subject = subject.decode('utf-8')
-    
-    with np.load(sisfall_dataset_processed_path/f"{subject}.npz") as subject_data:
-        windows = subject_data['windows']
-        labels = subject_data['labels']
-    for window, label in zip(windows, labels):
-        yield (window, label) if with_labels else window
-
-# deprecated
-def make_subject_dataset(subject, output_signature, with_labels):    
-    dataset = tf.data.Dataset.from_generator(
-        yield_subject_windows,
-        output_signature=output_signature,
-        args=(subject, with_labels)
-    )
-    return dataset
-# deprecated
-def make_dataset(subject_set, output_signature, with_labels, batch_size=None,
-                  shuffle_buffer_size=1000):
-    random.seed(0)
-    random.shuffle(subject_set)
-    
-    output_signature = output_signature if with_labels else output_signature[0]
-    
-    subject_ids_dataset = tf.data.Dataset.from_tensor_slices(subject_set)
-
-    dataset = subject_ids_dataset.interleave(
-        lambda subject: make_subject_dataset(subject, output_signature, with_labels),
-        cycle_length= tf.data.AUTOTUNE,
-        num_parallel_calls=tf.data.AUTOTUNE,
-        deterministic=False
-    )
-
-    dataset = dataset.cache()
-
-    dataset = dataset.shuffle(shuffle_buffer_size, reshuffle_each_iteration=True)
-
-    dataset = dataset.batch(batch_size) if batch_size else dataset
-
-    dataset = dataset.prefetch(tf.data.AUTOTUNE)
-
-    return dataset
-
-# deprecated
-def plot_frac_from_generator(subject_list, output_signature, batch_size, shuffle_buffer_size, save_dir):
-    
-    dataset = make_dataset(subject_list, output_signature, True, batch_size, shuffle_buffer_size)
-    fracs = [y.numpy()[:, 1].mean() for _, y in dataset]
-        
-    fig, ax = plt.subplots()
-    ax.plot(np.arange(len(fracs)), fracs, linewidth=0.8)
-
-    ax.set(xlabel='batch', ylabel='fraction of falls in batch',
-        title= 'Fraction of Falls in Batches of Shuffled Dataset from Generator with shuffle buffer of size {shuffle_buffer_size}')
-    ax.grid()
-
-    fig.savefig(save_dir/f"Fall_fractions_g_{shuffle_buffer_size}.png")
-
-
 def make_X_Y(subject_set, dataset_processed_path):
     
     with np.load(dataset_processed_path/f"{subject_set[0]}.npz") as subject_data:
@@ -134,19 +67,6 @@ def count_labels(subject_set, dataset_processed_path):
             labels_unencoded = np.argmax(labels_oneshot_encoded, axis=1)
             count.update(labels_unencoded)
     return count
-
-# only on sisfall dataset
-def count_labels_stratified_kfold(n_splits, subject_list, random_state, dataset_processed_path):
-    skf = StratifiedKFold(n_splits=n_splits, random_state=random_state, shuffle=True)
-    for fold, (train_index, test_index) in enumerate(skf.split(subject_list, subject_type)):
-        
-        train_set = [subject_list[i] for i in train_index]
-        val_set = [subject_list[i] for i in test_index]
-        train_count = count_labels(train_set, dataset_processed_path)
-        val_count = count_labels(val_set, dataset_processed_path)
-        
-        print(f"fold {fold} train set has: {train_count[0]} ADLs, {train_count[1]} falls, {(train_count[1]/train_count[0]):.2f} fall to ADL ratio")
-        print(f"fold {fold} val set has: {val_count[0]} ADLs, {val_count[1]} falls, {(val_count[1]/val_count[0]):.2f} fall to ADL ratio")
 
 # only on sisfall dataset
 def count_labels_stratified_kfolds_wTestset(test_size, subject_list, n_splits, random_state, dataset_processed_path):
@@ -236,50 +156,6 @@ def fit_normalizer(X_train, save_path=None):
 def normalize(X, mean, std):
     return ((X - mean) / std)
 
-# need fixing
-def window_mean_std(X):
-    X = np.squeeze(np.asarray(X), axis=-1)
-    return X.mean(axis=2), X.std(axis=2)
-# need fixing
-def plot_before_after_norm(subject, dataset_processed_path, norm_layer, title, save_dir):
-    
-    with np.load(dataset_processed_path/f"{subject}.npz") as subject_data:
-        windows = subject_data['windows']
-        labels = subject_data['labels']
-    
-    is_fall = labels.argmax(axis=1) == 1
-    windows_norm = np.asarray(norm_layer(windows))
- 
-    rows = {
-        "before normalization": window_mean_std(windows),
-        "globally normalized": window_mean_std(windows_norm),
-    }
- 
-    fig, axes = plt.subplots(2, 6, figsize=(20, 7), sharex="row", sharey="row",
-                             layout="constrained")
- 
-    for r, (row_name, (mu, sd)) in enumerate(rows.items()): 
-        for c, ch in enumerate(CH_NAMES):
-            ax = axes[r, c]
-            
-            for fall, name, color, size, alpha in [(False, "ADL", "#7f7f7f", 4, 0.3),
-                                                   (True, "Fall", "#d62728", 8, 0.6)]:
-                m = (is_fall == fall) & (sd[:, c] > 0)
-                ax.scatter(mu[m, c], sd[m, c], s=size, color=color, alpha=alpha,
-                           edgecolors="none", rasterized=True,
-                           label=f"{name} (n={m.sum():,})")
-            ax.set_yscale("log")
-            ax.set_xlabel("window mean")
-            if r == 0:
-                ax.set_title(ch)
-        axes[r, 0].set_ylabel(f"{row_name}\nwindow std (log)")
- 
-    leg = axes[0, 0].legend(markerscale=3, fontsize=8, loc="upper left")
-    for h in leg.legend_handles:
-        h.set_alpha(1)
-    fig.suptitle(title)
-    
-    fig.savefig(save_dir/f"meanstd_before_after_{subject}.png", dpi=300, bbox_inches="tight")
 
 
 if __name__ == "__main__":
