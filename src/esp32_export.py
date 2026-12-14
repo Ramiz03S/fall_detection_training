@@ -4,6 +4,8 @@ import numpy as np
 from pathlib import Path
 from ai_edge_litert.interpreter import Interpreter
 
+DATASET_USED = "kfall" # or "sisfall"
+
 def wrap(items, per_line=10, indent="  "):                  
     lines = [", ".join(items[i:i + per_line]) for i in range(0, len(items), per_line)]
     return indent + (",\n" + indent).join(lines)
@@ -15,8 +17,9 @@ def ints(a):
     return [str(int(v)) for v in np.asarray(a).ravel()]
 
 def main():
-    load_dotenv() 
-    norm_stats_path = Path(os.environ.get("BEST_MODEL_NORM_STATS_PATH"))
+    load_dotenv()
+    prefix = DATASET_USED.upper()   # "SISFALL" or "KFALL"
+    norm_stats_path = Path(os.environ.get(f"{prefix}_BEST_MODEL_NORM_STATS_PATH"))
     quantize_export_path = Path(os.environ.get("QUANTIZE_EXPORT_PATH"))
     esp32_export_path = Path(os.environ.get("ESP32_EXPORT_PATH"))
     esp32_export_path.mkdir(parents=True, exist_ok=True)
