@@ -3,6 +3,10 @@ import json
 from pathlib import Path
 from dotenv import load_dotenv
 import numpy as np
+import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
+from collections import Counter
+import scipy
 import tensorflow as tf
 import keras
 from sklearn.metrics import roc_auc_score
@@ -14,9 +18,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-RUN = "kfall"
 RUN_DESCRIPTION = ""
-DATASET_USED = "kfall" # or "kfall"
+DATASET_USED = "sisfall" # or "kfall"
+RUN = DATASET_USED
 EPOCHS = 200
 BATCH_SIZE = 512
 ALPHA_FALLS = 0.97
@@ -85,7 +89,7 @@ def compile_model(tinyCNN_model_instance, loss_fun, lr = LEARNING_RATE):
             # 1 − specificity is the false alarm rate
         ])
 
-def confusion_metrics(y_true, p_fall, threshold=THRESHOLD_FALLS):
+def confusion_metrics(y_true = None, p_fall = None, threshold=THRESHOLD_FALLS):
     # y_true: 1 = fall, 0 = ADL. p_fall: softmax probability of the fall class.
     # A window counts as a fall when p_fall > threshold, the same strict ">" rule keras.metrics.Recall uses,
     # so these numbers match the "sensitivity"/"specificity" metrics logged during training.
@@ -234,6 +238,84 @@ def plot_training_curves(log_path, save_path):
     ax_rate.legend(loc="lower right")
     fig.tight_layout()
     _save(fig, save_path)
+
+def prepare_subject_files(subject, dataset, resampling_method="decimate"):
+    
+    load_dotenv(override=True)  
+
+    if dataset == "sisfall":
+        dataset_loaded_path = Path(os.environ.get("SISFALL_DATASET_LOADED_ROOT"))
+    elif dataset == "kfall":
+        dataset_loaded_path = Path(os.environ.get("KFALL_DATASET_LOADED_ROOT"))
+    
+    subject_files = []
+    
+    for file in (dataset_loaded_path/subject).iterdir():
+
+        file_dict = {}
+        
+        trial_df = pd.read_csv(file)
+
+        if dataset == "sisfall":
+            # resampling down to 100 Hz
+            if resampling_method == "decimate":
+                x = trial_df.iloc[:, :6].to_numpy(dtype=float)
+                y = trial_df.iloc[:, 6].to_numpy()
+
+                x_100 = scipy.signal.decimate(x, 2, axis=0)
+                y_100 = pd.Series(y).groupby(np.arange(len(y)) // 2).max().to_numpy()
+
+                trial_np = np.concatenate((x_100, y_100.reshape(-1, 1)), axis=1)
+            elif resampling_method == "average":
+                trial_df.index = pd.to_timedelta(np.arange(len(trial_df)) / 200, unit="s")
+                df1 = trial_df.iloc[:, [0,1,2,3,4,5]].resample("10ms").mean()
+                df2 = trial_df.iloc[:, [6]].resample("10ms").max()
+                trial_df = pd.concat([df1, df2],axis=1)
+                trial_np = trial_df.to_numpy()
+
+        if dataset == "kfall":
+            x = trial_df.iloc[:, 1:7].to_numpy(dtype=float)
+            y = trial_df.iloc[:, 7:8].to_numpy(dtype=int)
+
+            trial_np = np.concatenate((x, y), axis=1)
+
+        file_dict["type"] = 0
+
+        if dataset == "kfall":
+            is_fall = 20 <= int(file.name[4:6]) <= 34
+        if dataset == "sisfall":
+            is_fall = file.name.startswith("F")
+
+        # extending the fall phase by 0.5s at 100 Hz (50 samples)
+        if is_fall:
+            file_dict["type"] = 1
+            labels = trial_np[:, -1]
+            fall_indicies = np.where(labels == 1)
+            last_fall_index = fall_indicies[0][-1]
+            extended_fall_range_end = min(labels.shape[0], last_fall_index + 50 + 1)
+            labels[last_fall_index + 1: extended_fall_range_end] = 1
+            
+            # we now cut the remainder of the trial after the extended fall period as advised by the paper
+            # will cut after 50 more samples after the extended fall period, to allow for more windows over the fall range
+            trial_cut_range_end = min(extended_fall_range_end + 50, labels.shape[0])
+            trial_np = trial_np[:trial_cut_range_end]
+            
+            
+        # perform sliding windows of length 50 samples, and stride 10 samples
+        windows_view = sliding_window_view(trial_np, 50, axis=0)[::10]
+        window_labels = np.zeros(windows_view.shape[0]) # each window gets a final class label of 0 or 1 (fall)
+        
+        for i, labels in enumerate(windows_view[:,-1]):
+            counter = Counter(labels)
+            if counter[1]>= 20: 
+                window_labels[i] = 1
+        
+        file_dict["windows"] = windows_view[:,:-1].astype(np.float32)[..., np.newaxis]
+        file_dict["labels"] = np.eye(2, dtype=np.int32)[window_labels.astype(np.int32)]
+
+        subject_files.append(file_dict)
+
+    return subject_files
 
 def final_train():
 
@@ -407,6 +489,110 @@ def test():
         spec = "  n/a " if m["specificity"] is None else f"{m['specificity']:.4f}"
         print(f"    {subject}: sensitivity {sens}  specificity {spec}  (falls={m['n_falls']}, adls={m['n_adls']})")
 
+def test_subject(subject, dataset, model):
+
+    load_dotenv(override=True)
+    
+    runs_path = (Path(os.environ.get("RUNS_ROOT")))/dataset
+    test_run_path = runs_path/f'test_{dataset}'
+    # model = keras.models.load_model(test_run_path/'models'/'final.keras', compile=False)
+
+    subject_files = prepare_subject_files(subject, dataset)
+
+    norm_stats = np.load(test_run_path/"norm_stats.npz")
+    mean, std = norm_stats["mean"], norm_stats["std"]
+
+    tp, tn, fp, fn = 0, 0, 0, 0
+
+    for file in subject_files:
+        X_test = file["windows"]
+        Y_test = file["labels"]
+        file_type = file["type"]
+
+        X_test_n = normalize(X_test, mean, std)
+        prob_fall = model.predict(X_test_n, batch_size=BATCH_SIZE, verbose=0)[:, 1]
+        y_test = Y_test.argmax(axis=1)
+
+        pred_fall = prob_fall > THRESHOLD_FALLS
+
+        if(len(np.nonzero(pred_fall)[0]) == 0 and file_type == 0):
+            tn += 1
+        elif(len(np.nonzero(pred_fall)[0]) != 0 and file_type == 0):
+            fp += 1
+        elif(len(np.nonzero(pred_fall)[0]) == 0 and file_type == 1):
+            fn += 1
+        elif(len(np.intersect1d(np.nonzero(pred_fall),np.nonzero(y_test))) != 0 and file_type == 1):
+            tp += 1
+        elif(len(np.intersect1d(np.nonzero(pred_fall),np.nonzero(y_test))) == 0 and file_type == 1):
+            fp += 1
+
+    return {"tp" : tp, "fn" : fn, "fp" : fp, "tn" : tn}
+
+def file_based_test():
+
+    load_dotenv(override=True)
+
+    if DATASET_USED == "sisfall":
+        dataset_processed_path = Path(os.environ.get("SISFALL_DATASET_PROCESSED_ROOT"))
+    elif DATASET_USED == "kfall":
+        dataset_processed_path = Path(os.environ.get("KFALL_DATASET_PROCESSED_ROOT"))
+
+    print("Data path:", dataset_processed_path.resolve())
+
+    runs_path = (Path(os.environ.get("RUNS_ROOT")))/DATASET_USED
+    test_run_path = runs_path/f'test_{RUN}'
+    model = keras.models.load_model(test_run_path/'models'/'final.keras', compile=False)
+
+    with open(test_run_path/'hparams.json') as f:
+        hp = json.load(f)
+    test_set = hp["test_set"]
+
+    CM_subjects = {}
+    CM_overall = {}
+    CM_overall["tp"] = 0 
+    CM_overall["tn"] = 0
+    CM_overall["fp"] = 0
+    CM_overall["fn"] = 0
+
+    for subject in test_set:
+        CM = test_subject(subject, DATASET_USED, model)
+        tp = CM["tp"]
+        tn = CM["tn"]
+        fp = CM["fp"]
+        fn = CM["fn"]
+        CM["sensitivity"] = tp / (tp + fn) if (tp + fn) > 0 else None
+        CM["specificity"] = tn / (tn + fp) if (tn + fp) > 0 else None
+        CM_subjects[subject] = CM
+
+        CM_overall["tp"] += tp
+        CM_overall["tn"] += tn
+        CM_overall["fp"] += fp
+        CM_overall["fn"] += fn
+    
+    tp = CM_overall["tp"]
+    tn = CM_overall["tn"]
+    fp = CM_overall["fp"]
+    fn = CM_overall["fn"]
+
+    CM_overall["sensitivity"] = tp / (tp + fn) if (tp + fn) > 0 else None
+    CM_overall["specificity"] = tn / (tn + fp) if (tn + fp) > 0 else None
+
+    results = {
+        "test_set": test_set,
+        "overall": CM_overall,
+        "per_subject": CM_subjects,
+    }
+
+    with open(test_run_path/'window_based_test_result.json', "w") as f:
+            json.dump(results, f, indent=4)
+    
+    # plot_save_path = Path(os.environ.get("PLOT_SAVE_ROOT"))/f"{DATASET_USED}"/f"{RUN}"
+    # plot_save_path.mkdir(parents=True, exist_ok=True)
+    plot_save_path = test_run_path/"file_based_plots"
+    plot_save_path.mkdir(parents=True, exist_ok=True)
+    plot_confusion_matrix(CM_overall, plot_save_path/'confusion_matrix.png')
+    plot_per_subject(CM_subjects, plot_save_path/'per_subject.png')
+
 if __name__ == "__main__":
 
-    test()
+    pass
