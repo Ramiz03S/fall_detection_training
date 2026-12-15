@@ -1,4 +1,5 @@
 import os
+import json
 from dotenv import load_dotenv
 import numpy as np
 from pathlib import Path
@@ -20,9 +21,12 @@ def main():
     load_dotenv()
     prefix = DATASET_USED.upper()   # "SISFALL" or "KFALL"
     norm_stats_path = Path(os.environ.get(f"{prefix}_BEST_MODEL_NORM_STATS_PATH"))
+    hparams_path = Path(os.environ.get(f"{DATASET_USED.upper()}_BEST_MODEL_HPARAMS_PATH"))
     quantize_export_path = Path(os.environ.get("QUANTIZE_EXPORT_PATH"))
     esp32_export_path = Path(os.environ.get("ESP32_EXPORT_PATH"))
     esp32_export_path.mkdir(parents=True, exist_ok=True)
+
+    threshold = json.loads(hparams_path.read_text())["threshold_falls"]
 
     norm_stats = np.load(norm_stats_path)
     mean = norm_stats['mean'] # (1, 6, 1, 1)
@@ -48,7 +52,10 @@ def main():
     (esp32_export_path / "norm_params.h").write_text(
         "#pragma once\n"
         f"static constexpr float kMean[6] = {{\n{wrap(floats(m))}\n}};\n"
-        f"static constexpr float kStd[6] = {{\n{wrap(floats(s))}\n}};\n")
+        f"static constexpr float kStd[6] = {{\n{wrap(floats(s))}\n}};\n"
+        "// fall when p_fall > kThreshold (strict, matches test.py)\n"
+        f"static constexpr float kThreshold = {floats([threshold])[0]};\n")
+        
 
 
 if __name__ == "__main__":
