@@ -6,6 +6,7 @@ from collections import Counter
 from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 import matplotlib.pyplot as plt
 import random
+from matplotlib.ticker import MaxNLocator
 import sys
 
 CH_NAMES = ["acc_x", "acc_y", "acc_z", "gyr_x", "gyr_y", "gyr_z"]
@@ -134,14 +135,17 @@ def plot_subject_labels(subject_set, dataset_processed_path, save_dir, filename 
         bottom += label_count
 
     fall_percentages = 100 * np.asarray(label_count) / bottom
-    ax.bar_label(p, labels=[f"{percent:.1f}%" for percent in fall_percentages])
+    ax.bar_label(p, labels=[f"{percent:.1f}%" for percent in fall_percentages], fontsize=12)
 
+    ax.set_title("ADL and fall counts per subject (percentage of falls shown above each bar)", fontsize=18)
+    ax.set_xlabel("Subject", fontsize=14)
+    ax.set_ylabel("Number of samples", fontsize=14)
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=20))
     ax.legend(loc="upper right")
     ax.grid()
     ax.set_axisbelow(True)
     fig.set_size_inches(18.5, 10.5)
     fig.savefig(save_dir/f"{filename}_subjects_label_distribution.png", dpi=300)
-
 
 def fit_normalizer(X_train, save_path=None):
 
@@ -164,13 +168,14 @@ if __name__ == "__main__":
     old_stdout = sys.stdout
     log_file = open("dataset_utils.log","w", encoding='utf-8')
     sys.stdout = log_file
-
+ 
     load_dotenv()  
     sisfall_dataset_processed_path = Path(os.environ.get("SISFALL_DATASET_PROCESSED_ROOT"))
     kfall_dataset_processed_path = Path(os.environ.get("KFALL_DATASET_PROCESSED_ROOT"))
-
     plot_save_path = Path(os.environ.get("PLOT_SAVE_ROOT"))
     plot_save_path.mkdir(parents=True, exist_ok=True)
+    
+    
 
     X_kfall, Y_kfall = make_X_Y(kfall_subject_list, kfall_dataset_processed_path)
     X_sisfall, Y_sisfall = make_X_Y(sisfall_subject_list, sisfall_dataset_processed_path)
@@ -180,6 +185,9 @@ if __name__ == "__main__":
 
     count_sisfall = count_labels(sisfall_subject_list, sisfall_dataset_processed_path)
     count_kfall = count_labels(kfall_subject_list, kfall_dataset_processed_path)
+    print("sisfall total counts of Falls, ADLS: ",count_sisfall[1],count_sisfall[0])
+    print("kfall total counts of Falls, ADLS: ",count_kfall[1],count_kfall[0])
+    
     print(f"Ratio of falls to ADLs across all subjects in sisfall dataset: {np.round(count_sisfall[1] / count_sisfall[0], 3)}")
     print(f"Ratio of falls to ADLs across all subjects in kfall dataset: {np.round(count_kfall[1] / count_kfall[0], 3)}")
 
@@ -193,14 +201,14 @@ if __name__ == "__main__":
     print("mean and std of kfall dataset: ")
     for i, ch in enumerate(CH_NAMES):
         print(f"{ch} : {mean_kfall.flatten()[i]:.3f} ± {std_kfall.flatten()[i]:.3f}")
-
+    
     plot_subject_labels(kfall_subject_list, kfall_dataset_processed_path, plot_save_path, filename='kfall_all_subjects_label_distribution')
     plot_subject_labels(sisfall_subject_list, sisfall_dataset_processed_path, plot_save_path, filename='sisfall_all_subjects_label_distribution')
-
     
-    count_labels_stratified_kfolds_wTestset(test_size=0.15, subject_list=sisfall_subject_list, n_splits=5, random_state=1, dataset_processed_path=sisfall_dataset_processed_path)
-    count_labels_kfolds_wTestset(test_size=0.15, subject_list=kfall_subject_list, n_splits=5, random_state=1, dataset_processed_path=kfall_dataset_processed_path)
-
+    
+    count_labels_stratified_kfolds_wTestset(test_size=0.15, subject_list=sisfall_subject_list, n_splits=5, random_state=5, dataset_processed_path=sisfall_dataset_processed_path)
+    count_labels_kfolds_wTestset(test_size=0.15, subject_list=kfall_subject_list, n_splits=5, random_state=5, dataset_processed_path=kfall_dataset_processed_path)
+    
     sys.stdout = old_stdout
     log_file.close()
    
